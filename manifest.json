@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rust Drops Overlay",
-  "version": "2.7.0",
+  "version": "2.9.2",
   "description": "Twitch üzerinde Rust drop ilerlemesini gösteren overlay.",
   "icons": {
     "128": "icon.png"
@@ -22,6 +22,7 @@
         "https://www.twitch.tv/*"
       ],
       "js": [
+        "fp.js",
         "overlay.js"
       ],
       "run_at": "document_idle"
@@ -37,5 +38,11 @@
         "font.ttf"
       ]
     }
-  ]
+  ],
+  "host_permissions": [
+    "https://twitch.facepunch.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
 }

@@ -7,6 +7,27 @@
 //    guarantee — Twitch can change that behavior at any time, so overlay.js
 //    still mutes on an ad as a fallback in case one gets through.
 (() => {
+  // Sekmeyi aktif göster: Twitch sekmenin arkada olduğunu anlamasın.
+  const keepAlive = () => {
+    const on = (k) => { try { return JSON.parse(localStorage.getItem("rdo:" + k)) !== false; } catch { return true; } };
+    return on("keepAlive") && on("run");
+  };
+  const spoof = (key, value) => {
+    const real = Object.getOwnPropertyDescriptor(Document.prototype, key)?.get;
+    if (!real) return;
+    Object.defineProperty(document, key, { configurable: true, get: () => (keepAlive() ? value : real.call(document)) });
+  };
+  spoof("hidden", false);
+  spoof("webkitHidden", false);
+  spoof("visibilityState", "visible");
+  spoof("webkitVisibilityState", "visible");
+  const realFocus = document.hasFocus.bind(document);
+  document.hasFocus = () => keepAlive() || realFocus();
+  const swallow = (e) => { if (keepAlive()) e.stopImmediatePropagation(); };
+  for (const type of ["visibilitychange", "webkitvisibilitychange"]) addEventListener(type, swallow, true);
+  // Sadece pencerenin blur'u engellenir; input'ların blur'u çalışmaya devam eder.
+  addEventListener("blur", (e) => { if (e.target === window) swallow(e); }, true);
+
   const original = window.fetch;
 
   function adBlockOn() {

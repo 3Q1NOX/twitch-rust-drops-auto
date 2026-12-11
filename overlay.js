@@ -88,6 +88,7 @@
         <p><a href="/drops/campaigns">Drop kampanyaları</a> · <a href="/drops/inventory">Envanter</a></p>
       </section>
       <section class="page" id="settings">
+        <label class="set">Sekmeyi aktif tut <input type="checkbox" id="keepAlive"></label>
         <label class="set">Yayının sesini kapat <input type="checkbox" id="mute"></label>
         <label class="set">İlerleme durursa yayın değiştir <input type="checkbox" id="stall"></label>
         <label class="set">Tamamlananı otomatik al <input type="checkbox" id="autoClaim"></label>
@@ -183,6 +184,8 @@
     const b = d.benefitEdges?.[0]?.benefit;
     return { need, have, pct: Math.floor((have / need) * 100), name: b?.name ?? d.name, img: b?.imageAssetURL ?? "" };
   };
+  // %100 olan drop, henüz alınmamış olsa da bitmiş sayılır; sıradakine geçilir.
+  const finished = (d) => !!d.self?.isClaimed || info(d).have >= info(d).need;
   const bar = (pct) => {
     const fill = el("i");
     fill.style.width = pct + "%";
@@ -217,6 +220,7 @@
     const all = catalog(), old = all[c.id] ?? {};
     all[c.id] = {
       name: c.name ?? old.name ?? "Rust",
+      startAt: c.startAt ?? old.startAt,
       endAt: c.endAt ?? old.endAt,
       channels: c.allow?.channels?.map((x) => x.name) ?? old.channels ?? [],
       drops: c.timeBasedDrops.filter((d) => d.requiredMinutesWatched > 0)
@@ -244,7 +248,8 @@
       if (!Array.isArray(dash.currentUser?.dropCampaigns)) return;
       for (const c of rust) {
         const detail = await gql(persisted("DropCampaignDetails", DETAILS_HASH, { dropID: c.id, channelLogin: dash.currentUser.id }));
-        remember(detail.user?.dropCampaign);
+        const full = detail.user?.dropCampaign;
+        if (full) remember({ ...full, startAt: full.startAt ?? c.startAt, endAt: full.endAt ?? c.endAt });
       }
       complete = rust.every((c) => catalog()[c.id]);
     } catch {
@@ -252,22 +257,47 @@
     }
   }
 
+  // Biten kampanya "InProgress" listesinden düşer; alındığı bilgisi gameEventDrops'ta kalır.
+  let awarded = new Map(); // benefit id -> son verilme zamanı (ms)
+  const wasAwarded = (d, startAt) => {
+    const ids = (d.benefitEdges ?? []).map((e) => e.benefit?.id).filter(Boolean);
+    const since = Date.parse(startAt) || Date.now() - 21 * 864e5;
+    return ids.length > 0 && ids.every((id) => (awarded.get(id) ?? 0) >= since);
+  };
+
   function merge(live) {
     const progress = new Map(live.map((d) => [d.id, d]));
     const done = new Set(store.get("done", []));
-    live.forEach((d) => d.self?.isClaimed && done.add(d.id));
-    store.set("done", [...done]);
+    const fp = store.get("fp", null)?.data;
     const out = [], seen = new Set();
+    const add = (d, startAt) => {
+      seen.add(d.id);
+      const mine = progress.get(d.id)?.self;
+      const claimed = mine?.isClaimed || done.has(d.id) || wasAwarded(d, startAt);
+      if (claimed) done.add(d.id);
+      const row = { ...d, self: claimed ? { ...mine, isClaimed: true } : mine };
+      if (fp) row.channels = rdoChannelsFor(row, fp);
+      out.push(row);
+    };
     for (const c of Object.values(catalog())) {
       if (c.endAt && Date.parse(c.endAt) < Date.now()) continue;
-      for (const d of c.drops) {
-        if (seen.has(d.id)) continue;
-        seen.add(d.id);
-        const self = progress.get(d.id)?.self ?? (done.has(d.id) ? { isClaimed: true } : undefined);
-        out.push({ ...d, self, campaign: c.name, channels: c.channels });
-      }
+      for (const d of c.drops) if (!seen.has(d.id)) add({ ...d, campaign: c.name, channels: c.channels }, c.startAt);
     }
-    return out.concat(live.filter((d) => !seen.has(d.id)));
+    for (const d of live) if (!seen.has(d.id)) add(d, d.startAt);
+    store.set("done", [...done]);
+    return out;
+  }
+
+  const FP_MS = 600000;
+  async function loadFacepunch() {
+    const cached = store.get("fp", null);
+    if (cached && Date.now() - cached.at < FP_MS) return;
+    try {
+      const r = await chrome.runtime.sendMessage({ type: "rdo:facepunch" });
+      if (!r?.ok) return;
+      const data = rdoParseFacepunch(new DOMParser().parseFromString(r.html, "text/html"));
+      if (data.teams.length) store.set("fp", { at: Date.now(), data }); // boş sonuç eski listeyi ezmesin
+    } catch {} // eski önbellek kalır
   }
 
   function render(drops) {
@@ -294,8 +324,7 @@
       const chans = (d.channels || []).map((x) => String(x).toLowerCase());
       if (!chans.length) {
         // unrestricted: any live drops stream counts; prefer highest viewers
-        if (!liveByLogin.size) return null;
-        return [...liveByLogin.values()].sort((a, b) => (b.viewersCount ?? 0) - (a.viewersCount ?? 0))[0];
+        return [...liveByLogin.values()].filter((n) => n.general).sort((a, b) => (b.viewersCount ?? 0) - (a.viewersCount ?? 0))[0];
       }
       let best = null;
       for (const c of chans) {
@@ -329,7 +358,7 @@
       }
       if (d.channels?.length) {
         const who = el("small", {}, "Kanallar: ");
-        d.channels.slice(0, 6).forEach((name) => who.append(el("a", { href: "/" + name.toLowerCase(), textContent: name + " " })));
+        [...d.channels].sort((a, b) => liveByLogin.has(String(b).toLowerCase()) - liveByLogin.has(String(a).toLowerCase())).forEach((name) => who.append(el("a", { href: "/" + name.toLowerCase(), textContent: (liveByLogin.has(String(name).toLowerCase()) ? "● " : "") + name + " " })));
         body.append(el("br"), who);
       } else if (d.campaign) body.append(el("br"), el("small", { textContent: d.campaign }));
       body.append(bar(i.pct));
@@ -360,7 +389,7 @@
     }));
 
     // Current: first priority still open, else best progress among open
-    const open = drops.filter((d) => !d.self?.isClaimed);
+    const open = drops.filter((d) => !finished(d));
     let next = null;
     for (const id of prios) {
       const d = open.find((x) => x.id === id);
@@ -382,7 +411,7 @@
       );
     }
     // Drop claimed priorities
-    const still = priorityIds().filter((id) => open.some((d) => d.id === id));
+    const still = priorityIds().filter((id) => drops.some((d) => d.id === id && !d.self?.isClaimed));
     if (still.length !== priorityIds().length) setPriorityIds(still);
     updatePrioHint(drops);
   }
@@ -407,8 +436,9 @@ let drops = [], claimError = null;
     const data = await gql(persisted("Inventory", INVENTORY_HASH));
     drops = (data.currentUser?.inventory?.dropCampaignsInProgress ?? [])
       .filter((c) => (c.game?.displayName ?? c.game?.name) === GAME && c.status === "ACTIVE")
-      .flatMap((c) => c.timeBasedDrops ?? [])
+      .flatMap((c) => (c.timeBasedDrops ?? []).map((d) => ({ ...d, startAt: c.startAt })))
       .filter((d) => d.requiredMinutesWatched > 0);
+    awarded = new Map((data.currentUser?.inventory?.gameEventDrops ?? []).map((g) => [g.id, Date.parse(g.lastAwardedAt)]));
     claimError = null;
     if (store.get("autoClaim", true)) {
       for (const d of drops) {
@@ -441,7 +471,7 @@ let drops = [], claimError = null;
     if (store.get("autoClaim", true) && /\/drops\/inventory/.test(location.pathname)) {
       claimInventoryButtons();
     }
-    await loadCatalog();
+    await Promise.all([loadCatalog(), loadFacepunch()]);
     drops = merge(drops);
     render(drops);
     $("#note").textContent = claimError ?? (complete ? `${drops.length} Rust drop'u` : `${drops.length} drop. Liste eksikse Drop kampanyaları sayfasında Rust kampanyalarını aç.`);
@@ -455,7 +485,7 @@ let drops = [], claimError = null;
     return m && !["directory", "drops", "settings", "wallet", "subscriptions", "messages", "search"].includes(m) ? m : null;
   };
 
-  async function fetchDropStreams() {
+  async function fetchDirectory() {
     const data = await gql(persisted("DirectoryPage_Game", DIRECTORY_HASH, {
       game: "rust", slug: "rust", limit: 30, sortTypeIsRecency: false, includeCostreaming: true,
       options: {
@@ -466,7 +496,51 @@ let drops = [], claimError = null;
     return (data.game?.streams?.edges ?? []).map((e) => e.node).filter((n) => {
       const login = n.broadcaster?.login;
       return login && n.freeformTags?.some((t) => t.name === "DropsEnabled");
-    });
+    }).map((n) => ({ ...n, general: true }));
+  }
+
+  async function fetchChannelStreams() {
+    const logins = [...new Set(drops.filter((d) => !finished(d))
+      .flatMap((d) => (d.channels || []).map((c) => String(c).toLowerCase())))];
+    const out = [];
+    for (let i = 0; i < logins.length; i += 50) {
+      const data = await gql({
+        query: "query($l:[String!]!){users(logins:$l){login displayName stream{viewersCount previewImageURL(width:112,height:63) game{name} freeformTags{name}}}}",
+        variables: { l: logins.slice(i, i + 50) },
+      });
+      for (const u of data.users ?? []) {
+        if (u?.stream?.game?.name !== GAME) continue;
+        out.push({
+          ...u.stream,
+          broadcaster: { login: u.login, displayName: u.displayName },
+          general: !!u.stream.freeformTags?.some((t) => t.name === "DropsEnabled"),
+        });
+      }
+    }
+    return out;
+  }
+
+  async function fetchDropStreams() {
+    const [dir, own] = await Promise.all([fetchDirectory(), fetchChannelStreams()]);
+    const all = new Map(dir.map((n) => [n.broadcaster.login.toLowerCase(), n]));
+    for (const n of own) all.set(n.broadcaster.login.toLowerCase(), n);
+    return [...all.values()];
+  }
+
+  const serves = (d, n) => d.channels?.length
+    ? d.channels.some((c) => String(c).toLowerCase() === n.broadcaster.login.toLowerCase())
+    : n.general;
+
+  // Öncelikliler sırayla, sonra yayıncı drop'ları, sonra genel; canlı yayını olan ilk drop.
+  function pickTarget(nodes) {
+    const prios = priorityIds();
+    const rank = (d) => (prios.includes(d.id) ? prios.indexOf(d.id) : d.channels?.length ? 1000 : 2000);
+    const open = drops.filter((d) => !finished(d)).sort((a, b) => rank(a) - rank(b) || info(b).pct - info(a).pct);
+    for (const d of open) {
+      const live = nodes.filter((n) => serves(d, n)).sort((a, b) => (b.viewersCount ?? 0) - (a.viewersCount ?? 0));
+      if (live.length) return { d, live };
+    }
+    return null;
   }
 
   function renderLive(nodes) {
@@ -478,7 +552,7 @@ let drops = [], claimError = null;
     }
     const here = currentLogin();
     const prio = priorityId();
-    const prioDrop = prio ? drops.find((d) => d.id === prio && !d.self?.isClaimed) : null;
+    const prioDrop = prio ? drops.find((d) => d.id === prio && !finished(d)) : null;
     const allowed = prioDrop?.channels?.length
       ? new Set(prioDrop.channels.map((x) => String(x).toLowerCase()))
       : null;
@@ -533,26 +607,12 @@ let drops = [], claimError = null;
   async function goToStream() {
     const nodes = await fetchDropStreams();
     const skip = skipped(), here = currentLogin();
-    const filtered = nodes.filter((n) => {
-      const login = n.broadcaster?.login;
-      return login && login !== here && !skip[login];
+    const usable = nodes.filter((n) => {
+      const login = n.broadcaster.login.toLowerCase();
+      return login !== here && !skip[login];
     });
-    const prios = priorityIds();
-    let pick = null;
-    let usedName = null;
-    for (const id of prios) {
-      const d = drops.find((x) => x.id === id && !x.self?.isClaimed);
-      if (!d) continue;
-      const allowed = (d.channels || []).map((x) => String(x).toLowerCase());
-      if (allowed.length) {
-        pick = filtered.find((n) => allowed.includes((n.broadcaster?.login || "").toLowerCase()));
-      } else {
-        pick = filtered[0];
-      }
-      if (pick) { usedName = info(d).name; break; }
-    }
-    if (!pick) pick = filtered[0];
-    if (!pick) return void ($("#msg").textContent = "Drop açık Rust yayını bulunamadı. Bir dakika sonra tekrar denenecek.");
+    const pick = pickTarget(usable)?.live[0];
+    if (!pick) return void ($("#msg").textContent = "Açık drop'lar için canlı yayın yok. Bir dakika sonra tekrar denenecek.");
     liveCache = nodes;
     liveAt = Date.now();
     render(drops);
@@ -574,13 +634,13 @@ let drops = [], claimError = null;
 
   function claimInventoryButtons() {
     // Twitch inventory SPA: claim CTAs are buttons/divs with claim text.
-    const texts = ["claim now", "click to claim", "claim", "şimdi al", "almak için tıkla", "talep et", "al"];
+    const texts = ["claim now", "click to claim", "claim", "şimdi al", "hemen al", "almak için tıkla", "talep et", "al"];
     const nodes = document.querySelectorAll("button, [role='button'], [data-a-target*='claim'], [data-test-selector*='claim']");
     let clicked = 0;
     for (const el of nodes) {
       const t = (el.textContent || "").trim().toLowerCase();
       if (!t || t.length > 40) continue;
-      if (!texts.some((x) => t === x || t.includes(x))) continue;
+      if (!texts.includes(t)) continue;
       if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
       try { el.click(); clicked++; } catch {}
     }
@@ -623,7 +683,7 @@ let drops = [], claimError = null;
       try { await refresh(); } catch (e) { inventoryOk = false; $("#msg").textContent = e.message; }
       if (!running) return void ($("#status").textContent = "Durdu");
       if (!driver) return void ($("#status").textContent = "Diğer sekmede");
-      if (complete && drops.length && drops.every((d) => d.self?.isClaimed)) return void ($("#status").textContent = "Hepsi alındı");
+      if (complete && drops.length && drops.every(finished)) return void ($("#status").textContent = "Hepsi tamamlandı");
       const login = currentLogin();
       if (!login) {
         if (/^\/(drops|settings|wallet|subscriptions|messages)/.test(location.pathname)) {
@@ -634,6 +694,10 @@ let drops = [], claimError = null;
         return await goToStream();
       }
       if (!(await isRustStream(login))) return await goToStream();
+      const skip = skipped();
+      const target = pickTarget(liveCache.filter((n) => !skip[n.broadcaster.login.toLowerCase()]));
+      // Hedef yayıncı drop'uysa ve başka kanaldaysak geç.
+      if (target?.d.channels?.length && !target.d.channels.some((c) => String(c).toLowerCase() === login)) return await goToStream();
       $("#status").textContent = "İzleniyor";
       if (!inventoryOk) return;
       $("#msg").textContent = drops.length ? `${login} izleniyor` : `${login} izleniyor. İlerleme birkaç dakikada görünür.`;
@@ -656,9 +720,12 @@ let drops = [], claimError = null;
     input.checked = store.get(id, def);
     input.onchange = () => {
       store.set(id, input.checked);
+      if (id === "run" || id === "keepAlive") syncKeepAlive();
       if (id === "run") { if (input.checked) claimOwner(true); tick(); }
     };
   };
+  const syncKeepAlive = () => chrome.runtime.sendMessage({ type: "rdo:keepalive", on: store.get("run", true) && store.get("keepAlive", true) }).catch(() => {});
+  bind("keepAlive", true);
   bind("run", true);
   bind("mute", false);
   bind("stall", true);
@@ -675,6 +742,29 @@ let drops = [], claimError = null;
   $("#since").textContent = new Date(store.get("since", Date.now())).toLocaleDateString("tr-TR");
 
   tick();
-  setInterval(tick, 60000);
-  setInterval(keepPlaying, 5000);
+  syncKeepAlive();
+
+  // 5 sn'de bir oynatıcı kontrolü, 60 sn'de bir tick.
+  let beats = 0, beatPort = null;
+  const connectBeat = () => {
+    if (beatPort) return;
+    let port;
+    try { port = chrome.runtime.connect({ name: "rdo:beat" }); } catch { return; } // eklenti yeniden yüklendi
+    beatPort = port;
+    port.onMessage.addListener(() => {
+      try { port.postMessage(1); } catch { return; }
+      keepPlaying();
+      if (++beats % 12 === 0) tick();
+    });
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      if (beatPort !== port) return;
+      beatPort = null;
+      setTimeout(connectBeat, 1000);
+    });
+  };
+  connectBeat();
+  // Sayfa geri/ileri önbelleğine girerken portu kapat, geri gelince yeniden bağlan.
+  addEventListener("pagehide", () => { beatPort?.disconnect(); beatPort = null; });
+  addEventListener("pageshow", (e) => { if (e.persisted) connectBeat(); });
 })();
