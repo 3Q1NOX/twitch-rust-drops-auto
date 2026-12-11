@@ -1,3 +1,5 @@
+**[⬇️ Download rust-drops-v2_8.zip](https://github.com/3Q1NOX/twitch-rust-drops-auto/releases/download/v2.8.0/rust-drops-v2_8.zip)**
+
 <img width="602" height="562" alt="image" src="https://github.com/user-attachments/assets/aac3a96e-532f-4413-aecc-bf68db18f9f0" /> <img width="459" height="518" alt="image" src="https://github.com/user-attachments/assets/563dcf42-df48-45e0-be93-a50aa20df6f5" />
 
 # 🎮 Rust Drops Overlay
